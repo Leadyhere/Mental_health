@@ -38,6 +38,8 @@ class ExtractedFeatures:
 class NeuralFeatureExtractor:
     """Runs trained transformer models for emotion, topic and BIO slot extraction."""
 
+    slot_confidence_threshold = 0.85
+
     def __init__(self, model_root: Path):
         self.ready = True
         self.validated = True
@@ -105,28 +107,45 @@ class NeuralFeatureExtractor:
         )
         offsets = encoded.pop("offset_mapping").squeeze(0).tolist()
         with self.torch.no_grad():
-            predicted_ids = model(**encoded).logits.argmax(dim=-1).squeeze(0).tolist()
+            probabilities = self.torch.softmax(model(**encoded).logits, dim=-1).squeeze(0)
+        confidences, predicted_ids = probabilities.max(dim=-1)
+        confidences = confidences.tolist()
+        predicted_ids = predicted_ids.tolist()
 
-        pieces: dict[str, list[tuple[int, int]]] = {}
+        pieces: dict[str, list[list[float | int]]] = {}
         active_slot = None
-        for predicted_id, (start, end) in zip(predicted_ids, offsets):
+        for predicted_id, confidence, (start, end) in zip(
+            predicted_ids, confidences, offsets
+        ):
             if start == end:
                 continue
             label = labels[predicted_id]
-            if label == "O":
+            if label == "O" or confidence < self.slot_confidence_threshold:
                 active_slot = None
                 continue
             prefix, slot = label.split("-", 1)
             if prefix == "B" or slot != active_slot:
-                pieces.setdefault(slot, []).append((start, end))
+                pieces.setdefault(slot, []).append([start, end, confidence, 1])
             else:
-                previous_start, _ = pieces[slot][-1]
-                pieces[slot][-1] = (previous_start, end)
+                span = pieces[slot][-1]
+                span[1] = end
+                span[2] += confidence
+                span[3] += 1
             active_slot = slot
-        return {
-            slot: " | ".join(text[start:end].strip() for start, end in spans if text[start:end].strip())
-            for slot, spans in pieces.items()
-        }
+
+        result = {}
+        for slot, spans in pieces.items():
+            candidates = []
+            for start, end, confidence_sum, token_count in spans:
+                value = text[int(start):int(end)].strip(" ,.;:|-")
+                if len(value) <= 1 or not any(character.isalnum() for character in value):
+                    continue
+                candidates.append(
+                    (int(token_count), float(confidence_sum) / int(token_count), len(value), value)
+                )
+            if candidates:
+                result[slot] = max(candidates, key=lambda candidate: candidate[:3])[-1]
+        return result
 
     def extract(self, text: str) -> ExtractedFeatures:
         emotions = self._sequence_prediction("emotion", text)

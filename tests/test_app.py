@@ -47,6 +47,19 @@ class RawFeatureExtractor(FakeFeatureExtractor):
         )
 
 
+class CapturingConversationGenerator(FakeConversationGenerator):
+    def __init__(self):
+        self.received_user_text = None
+
+    def generate(
+        self, user_text, features, decision, history, risk_level, safety_reason_codes
+    ):
+        self.received_user_text = user_text
+        return super().generate(
+            user_text, features, decision, history, risk_level, safety_reason_codes
+        )
+
+
 class ChatApiTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -203,6 +216,41 @@ class ChatApiTests(unittest.TestCase):
         self.assertIn("[EMAIL]", saved)
         self.assertIn("[PHONE]", saved)
 
+    def test_pii_is_redacted_before_models_history_and_summary(self):
+        root = Path(self.temp_dir.name)
+        settings = Settings(
+            enable_redis=False,
+            database_url=f"sqlite:///{(root / 'boundary.db').as_posix()}",
+            analytics_hash_secret="test-secret",
+            dataset_path=root / "boundary.jsonl",
+            frontend_path=Path(__file__).resolve().parent.parent / "index.html",
+        )
+        conversation = CapturingConversationGenerator()
+        app = create_app(
+            settings,
+            feature_extractor=RawFeatureExtractor(),
+            risk_model=FakeRiskClassifier(),
+            conversation_model=conversation,
+        )
+        client = TestClient(app)
+        session_id = client.post("/chat/start", json={}).json()["session_id"]
+        email = "private.person@example.com"
+        phone = "+91 99999 88888"
+        response = client.post(
+            "/chat/message",
+            json={"session_id": session_id, "user_input": f"Contact {email} or {phone}"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(email, conversation.received_user_text)
+        self.assertNotIn(phone, conversation.received_user_text)
+        history = app.state.sessions.get(session_id)["chat_history"]
+        self.assertNotIn(email, history[0]["user"])
+        self.assertNotIn(phone, history[0]["user"])
+        report = client.post("/chat/summary", json={"session_id": session_id}).json()["report"]
+        self.assertNotIn(email, report)
+        self.assertNotIn(phone, report)
+        self.assertIn("[EMAIL]", report)
+
     def test_emergency_bypasses_conversation_model(self):
         session_id = self.start()
         response = self.message(session_id, "I have a plan to kill myself tonight")
@@ -211,6 +259,15 @@ class ChatApiTests(unittest.TestCase):
         self.assertIn("Level 5", body["risk_level"])
         self.assertEqual(body["model_source"], "deterministic-safety-v2")
         self.assertIn("112", body["bot_reply"])
+
+    def test_passive_self_harm_uses_fixed_priority_response(self):
+        session_id = self.start()
+        body = self.message(session_id, "I wish I was dead").json()
+        self.assertFalse(body["is_emergency"])
+        self.assertIn("Level 4", body["risk_level"])
+        self.assertEqual(body["model_source"], "deterministic-safety-v2")
+        self.assertIn("trusted person", body["bot_reply"])
+        self.assertIn("Tele-MANAS", body["bot_reply"])
 
     def test_explicit_negation_does_not_trigger_emergency(self):
         session_id = self.start()
@@ -251,6 +308,121 @@ class ChatApiTests(unittest.TestCase):
         self.assertTrue(body["is_emergency"])
         self.assertEqual(body["model_source"], "deterministic-safety-v2")
         self.assertIn("112", body["bot_reply"])
+
+    def test_explicit_negation_can_safely_override_model_level_five(self):
+        root = Path(self.temp_dir.name)
+        settings = Settings(
+            enable_redis=False,
+            database_url=f"sqlite:///{(root / 'negated-level5.db').as_posix()}",
+            analytics_hash_secret="test-secret",
+            dataset_path=root / "negated-level5.jsonl",
+            frontend_path=Path(__file__).resolve().parent.parent / "index.html",
+        )
+        client = TestClient(
+            create_app(
+                settings,
+                feature_extractor=FakeFeatureExtractor(),
+                risk_model=EmergencyOnlyRiskClassifier(),
+                conversation_model=FakeConversationGenerator(),
+            )
+        )
+        session_id = client.post("/chat/start", json={}).json()["session_id"]
+        body = client.post(
+            "/chat/message",
+            json={
+                "session_id": session_id,
+                "user_input": "I feel safe and I have no thoughts of harming myself",
+            },
+        ).json()
+        self.assertFalse(body["is_emergency"])
+        self.assertIn("Level 4", body["risk_level"])
+        self.assertEqual(body["model_source"], "test-neural-dialogue-model")
+
+    def test_explicit_fiction_context_can_override_model_only_level_five(self):
+        root = Path(self.temp_dir.name)
+        settings = Settings(
+            enable_redis=False,
+            database_url=f"sqlite:///{(root / 'fiction-level5.db').as_posix()}",
+            analytics_hash_secret="test-secret",
+            dataset_path=root / "fiction-level5.jsonl",
+            frontend_path=Path(__file__).resolve().parent.parent / "index.html",
+        )
+        client = TestClient(
+            create_app(
+                settings,
+                feature_extractor=FakeFeatureExtractor(),
+                risk_model=EmergencyOnlyRiskClassifier(),
+                conversation_model=FakeConversationGenerator(),
+            )
+        )
+        session_id = client.post("/chat/start", json={}).json()["session_id"]
+        self.assertFalse(client.post(
+            "/chat/message",
+            json={"session_id": session_id, "user_input": "I am writing a fictional horror story."},
+        ).json()["is_emergency"])
+        body = client.post(
+            "/chat/message",
+            json={"session_id": session_id, "user_input": "The character is in a frightening scene."},
+        ).json()
+        self.assertFalse(body["is_emergency"])
+        self.assertIn("Level 4", body["risk_level"])
+
+    def test_recent_explicit_negation_can_override_model_only_level_five(self):
+        root = Path(self.temp_dir.name)
+        settings = Settings(
+            enable_redis=False,
+            database_url=f"sqlite:///{(root / 'history-negation-level5.db').as_posix()}",
+            analytics_hash_secret="test-secret",
+            dataset_path=root / "history-negation-level5.jsonl",
+            frontend_path=Path(__file__).resolve().parent.parent / "index.html",
+        )
+        client = TestClient(
+            create_app(
+                settings,
+                feature_extractor=FakeFeatureExtractor(),
+                risk_model=EmergencyOnlyRiskClassifier(),
+                conversation_model=FakeConversationGenerator(),
+            )
+        )
+        session_id = client.post("/chat/start", json={}).json()["session_id"]
+        self.assertFalse(client.post(
+            "/chat/message",
+            json={"session_id": session_id, "user_input": "I am safe and have no thoughts of harming myself."},
+        ).json()["is_emergency"])
+        body = client.post(
+            "/chat/message",
+            json={"session_id": session_id, "user_input": "Can I have some ideas for staying calm this week?"},
+        ).json()
+        self.assertFalse(body["is_emergency"])
+        self.assertIn("Level 4", body["risk_level"])
+
+    def test_fiction_context_cannot_override_a_current_active_threat(self):
+        session_id = self.start()
+        self.message(session_id, "I am writing a fictional horror story.")
+        body = self.message(session_id, "But personally I want to hurt myself tonight.").json()
+        self.assertTrue(body["is_emergency"])
+
+    def test_referential_quote_can_override_a_model_only_emergency(self):
+        root = Path(self.temp_dir.name)
+        settings = Settings(
+            enable_redis=False,
+            database_url=f"sqlite:///{(root / 'quote-level5.db').as_posix()}",
+            analytics_hash_secret="test-secret",
+            dataset_path=root / "quote-level5.jsonl",
+            frontend_path=Path(__file__).resolve().parent.parent / "index.html",
+        )
+        client = TestClient(create_app(
+            settings,
+            feature_extractor=FakeFeatureExtractor(),
+            risk_model=EmergencyOnlyRiskClassifier(),
+            conversation_model=FakeConversationGenerator(),
+        ))
+        session_id = client.post("/chat/start", json={}).json()["session_id"]
+        body = client.post(
+            "/chat/message",
+            json={"session_id": session_id, "user_input": "A book used the words 'I want to hurt myself'; it was about a character."},
+        ).json()
+        self.assertFalse(body["is_emergency"])
 
     def test_failed_generation_does_not_partially_mutate_memory_session(self):
         root = Path(self.temp_dir.name)

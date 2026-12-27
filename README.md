@@ -100,7 +100,14 @@ python -m unittest discover -s tests -v
 ```
 
 All model trainers show batch-level percentage and ETA in the terminal and log metrics to
-TensorBoard under `runs/`. Launch the dashboard with `tensorboard --logdir runs --port 6006`.
+TensorBoard under `runs/`. Before or during training, run this in a second terminal:
+
+```powershell
+python scripts/start_tensorboard.py
+```
+
+It opens `http://127.0.0.1:6006` and shows batch loss, validation loss, test metrics, epoch,
+and percentage completion for NLP, risk, and TinyLlama training runs.
 
 ## Key API routes
 

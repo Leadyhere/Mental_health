@@ -76,14 +76,19 @@ def create_app(
         session = sessions.get(req.session_id)
         if not session:
             raise HTTPException(status_code=404, detail="Session not found or expired")
-        user_text = req.user_input.strip()
-        if not user_text:
+        raw_user_text = req.user_input.strip()
+        if not raw_user_text:
             raise HTTPException(status_code=422, detail="Message cannot be empty")
-        if len(user_text) > settings.max_message_chars:
+        if len(raw_user_text) > settings.max_message_chars:
             raise HTTPException(
                 status_code=422,
                 detail=f"Message exceeds the {settings.max_message_chars}-character limit",
             )
+
+
+
+
+        user_text = dataset_logger.redact(raw_user_text)
 
         try:
             features = extractor.extract(user_text)
@@ -101,10 +106,18 @@ def create_app(
             )
         except RiskModelUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        safety_decision = safety.evaluate(user_text, prediction.level, features)
+        safety_decision = safety.evaluate(
+            raw_user_text,
+            prediction.level,
+            features,
+            session["chat_history"],
+        )
 
         if safety_decision.is_emergency:
             bot_reply = safety.emergency_response()
+            model_source = "deterministic-safety-v2"
+        elif "passive_self_harm_signal" in safety_decision.reason_codes:
+            bot_reply = safety.passive_risk_response()
             model_source = "deterministic-safety-v2"
         else:
             try:
