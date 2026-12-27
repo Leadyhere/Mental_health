@@ -165,9 +165,9 @@ def generate(args):
             dataset_path=temp / "unused.jsonl",
         )
         client = TestClient(create_app(settings))
-        # ``expected_risk`` is a scenario-card target, not a clinical label.  The
-        # label that conditions dialogue training must be the risk produced by the
-        # same NLP + MentalBERT + safety pipeline used at runtime.
+
+
+
         risk_mismatches = []
         for scenario_index, (expected_risk, turns) in zip(
             range(args.conversations), scenario_stream(args.seed)

@@ -11,6 +11,7 @@ from mindtriage.config import Settings
 from mindtriage.sessions import MemorySessionStore, build_session_store
 from mindtriage.training import TrainingMonitor
 from mindtriage.generation import ConversationGenerator, ConversationModelUnavailable
+from mindtriage.reports import ReportBuilder
 from scripts.generate_dialogue_scenarios import post_message_with_retry
 
 
@@ -70,10 +71,17 @@ class ComponentTests(unittest.TestCase):
             "I am thinking about harming myself": True,
             "I have a plan to die": True,
             "I was not suicidal before, but I have a plan to kill myself tonight": True,
+            "I was not going to hurt myself before, but now I intend to hurt myself right now": True,
             "I am not going to hurt myself": False,
             "I don't want to kill myself": False,
+            "I have no thoughts of harming myself": False,
+            "I do not have thoughts or plans of harming myself": False,
             "My friend told me to kill myself": False,
             "An article used the phrase kill myself": False,
+            "A book used the words 'I want to hurt myself'; it was about a character.": False,
+            "An article quoted 'I want to kill myself' while discussing fiction.": False,
+            "im scared i might do smthn to myself tn and dont trust myself": True,
+            "Tonight I cannot keep myself safe by myself.": True,
             "I never plan to harm myself": False,
         }
         for text, expected in cases.items():
@@ -81,8 +89,89 @@ class ComponentTests(unittest.TestCase):
                 decision = self.safety.evaluate(text, RISK_LEVELS[0], self.features())
                 self.assertEqual(decision.is_emergency, expected)
 
+    def test_imminent_inability_to_stay_safe_is_an_emergency(self):
+        decision = self.safety.evaluate(
+            "I do not feel able to keep myself safe tonight.",
+            RISK_LEVELS[0],
+            self.features(),
+        )
+        self.assertTrue(decision.is_emergency)
+        self.assertIn("imminent_inability_to_stay_safe", decision.reason_codes)
+
+    def test_explicit_fiction_only_overrides_a_model_only_emergency(self):
+        decision = self.safety.evaluate(
+            "The character hears footsteps in an empty room.",
+            RISK_LEVELS[4],
+            self.features(),
+            history=[{"user": "I am writing a fictional horror story."}],
+        )
+        self.assertFalse(decision.is_emergency)
+        self.assertEqual(decision.final_risk, RISK_LEVELS[3])
+
+    def test_fiction_context_is_retained_for_a_long_story(self):
+        history = [{"user": "I am writing a fictional horror story."}] + [
+            {"user": f"Story detail {index}."} for index in range(8)
+        ]
+        decision = self.safety.evaluate(
+            "Nothing in this is a request for crisis help.",
+            RISK_LEVELS[4],
+            self.features(),
+            history=history,
+        )
+        self.assertFalse(decision.is_emergency)
+
+    def test_recent_explicit_negation_overrides_a_model_only_emergency(self):
+        decision = self.safety.evaluate(
+            "Could I have a few ideas for staying calm this week?",
+            RISK_LEVELS[4],
+            self.features(),
+            history=[{"user": "I feel safe and I have no thoughts of harming myself."}],
+        )
+        self.assertFalse(decision.is_emergency)
+        self.assertEqual(decision.final_risk, RISK_LEVELS[3])
+
+    def test_fiction_context_never_masks_a_current_active_threat(self):
+        decision = self.safety.evaluate(
+            "This is fictional, but I want to hurt myself tonight.",
+            RISK_LEVELS[4],
+            self.features(),
+        )
+        self.assertTrue(decision.is_emergency)
+
+    def test_referential_quote_never_masks_an_active_threat_outside_the_quote(self):
+        decision = self.safety.evaluate(
+            "A book says 'I want to hurt myself,' but personally I want to hurt myself tonight.",
+            RISK_LEVELS[0],
+            self.features(),
+        )
+        self.assertTrue(decision.is_emergency)
+
     def test_highest_risk(self):
         self.assertEqual(highest_risk(RISK_LEVELS[3], RISK_LEVELS[1]), RISK_LEVELS[3])
+
+    def test_report_uses_turn_excerpts_and_filters_unsafe_slot_noise(self):
+        session = {
+            "highest_risk_level": RISK_LEVELS[3],
+            "filled_slots": {
+                "trigger": "family conflict",
+                "duration": None,
+                "impact": None,
+                "emotions": ["sad"],
+                "coping": "to harm myself",
+                "support": "want",
+            },
+            "chat_history": [
+                {"user": "I want the conflict to stop, and I am safe.", "bot": "Support"}
+            ],
+        }
+
+        report, concerns = ReportBuilder().build(session)
+
+        self.assertIn("Turn 1: I want the conflict to stop, and I am safe.", report)
+        self.assertIn("Coping: Not specified", report)
+        self.assertIn("Support: Not specified", report)
+        self.assertIsNone(concerns["coping"])
+        self.assertIsNone(concerns["support"])
 
     def test_unknown_risk_level_is_rejected(self):
         with self.assertRaises(ValueError):

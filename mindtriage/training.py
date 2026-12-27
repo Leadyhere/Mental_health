@@ -59,6 +59,7 @@ class TrainingMonitor:
                     "batches_per_epoch": steps_per_epoch,
                     "total_training_steps": self.total_steps,
                     "tensorboard": str(self.run_dir) if self.writer else "disabled",
+                    "tensorboard_url": "http://127.0.0.1:6006" if self.writer else None,
                 }
             ),
             flush=True,
